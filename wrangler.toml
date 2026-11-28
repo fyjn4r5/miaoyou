@@ -38,3 +38,7 @@ binding = "AI"
 [observability]
 enabled = false
 head_sampling_rate = 1
+
+# 发信功能（需先在 Cloudflare 验证发信域名）
+[[send_email]]
+name = "SEND_EMAIL"

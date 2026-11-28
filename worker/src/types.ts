@@ -15,6 +15,7 @@ export interface Env {
   MIGRATION_SECRET?: string;
   AI: Ai;
   ASSETS?: Fetcher;
+  SEND_EMAIL?: { send: (msg: any) => Promise<void> };
 }
 
 // 邮箱类型

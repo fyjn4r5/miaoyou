@@ -1240,4 +1240,29 @@ app.post('/api/admin/encryption/migrate', async (c) => {
   }
 });
 
+
+
+// 发送邮件（需配置 SEND_EMAIL 绑定与已验证发信域名）
+app.post('/api/send-email', async (c) => {
+  try {
+    if (!c.env.SEND_EMAIL) {
+      return c.json({ success: false, error: '未配置发信绑定 SEND_EMAIL' }, 503);
+    }
+    const body = await c.req.json();
+    const { from, to, subject, text } = body || {};
+    if (!from || !to || !subject) {
+      return c.json({ success: false, error: '缺少 from/to/subject' }, 400);
+    }
+    await c.env.SEND_EMAIL.send({
+      from,
+      to,
+      subject,
+      text: text || '',
+    });
+    return c.json({ success: true });
+  } catch (error) {
+    return c.json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500);
+  }
+});
+
 export default app;
