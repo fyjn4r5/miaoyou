@@ -35,3 +35,10 @@
 ## v1.1
 
 - 初始版本
+
+## 更新
+- 移植应用层 D1 加密（crypto.ts + 入口 configureEncryption + 数据库读写）。
+- 新增站点公告与旧数据加密迁移管理入口（/admin/notice、/admin/migrate），管理员密钥 MIGRATION_SECRET。
+- 首页 logo 窄屏显示“秒邮”。
+- 信用卡有效期改为当前年份+2~+4 动态生成。
+- 友情链接替换为精选软件，页脚加入该链接。

@@ -2,6 +2,7 @@ import React, { useContext, useState } from 'react'; // 导入 useState
 import { Outlet, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import Header from './Header';
+import AnnouncementBanner from './AnnouncementBanner';
 import Footer from './Footer';
 import SEO from './SEO';
 import { MailboxContext } from '../contexts/MailboxContext';
@@ -60,6 +61,7 @@ const Layout: React.FC = () => {
         <div className="starry-particle starry-particle-3" />
       </div>
       <SEO {...getSEOProps()} />
+      <AnnouncementBanner />
       <Header 
         mailbox={mailbox} 
         onMailboxChange={setMailbox} 

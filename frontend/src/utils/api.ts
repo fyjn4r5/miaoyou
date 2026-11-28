@@ -650,3 +650,22 @@ export interface AnnouncementData {
   endsAt: number;
   updatedAt: number;
 }
+export const getAnnouncement = async (): Promise<{ success: boolean; announcement?: AnnouncementData | null; error?: any }> => {
+  try {
+    const response = await fetch(apiUrl('/api/announcement'));
+
+    if (!response.ok) {
+      throw new Error('Failed to fetch announcement');
+    }
+
+    const data = await response.json();
+
+    if (data.success) {
+      return { success: true, announcement: data.announcement ?? null };
+    }
+    throw new Error(data.error || 'Unknown error');
+  } catch (error) {
+    console.error('Error fetching announcement:', error);
+    return { success: false, error };
+  }
+};
