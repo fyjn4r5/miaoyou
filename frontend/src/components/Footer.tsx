@@ -32,6 +32,9 @@ const Footer: React.FC<FooterProps> = ({ onShowInfo }) => {
             >
               {t("common.terms", "使用条款")}
             </button>
+            <a href="https://software7.indevs.in/" target="_blank" rel="noopener noreferrer" className="hover:text-primary transition-colors font-medium">
+              精选软件
+            </a>
           </div>
         </div>
       </Container>
