@@ -452,7 +452,7 @@ export const MailboxProvider: React.FC<MailboxProviderProps> = ({ children }) =>
       {/* [feat] 全局通知组件 */}
       {(errorMessage || successMessage) && (
         <div
-          className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] ${
+          className={`fixed bottom-4 left-0 right-0 flex justify-center z-[60] ${
             exiting ? 'animate-toast-exit' : 'animate-slide-up'
           }`}
         >
