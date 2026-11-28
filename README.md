@@ -380,3 +380,6 @@ Miaoyou/
 ## 📄 许可证
 
 [MIT License](./LICENSE)
+
+## 更新
+- 应用层 D1 加密、公告与迁移管理、发信 API、UI 调整。

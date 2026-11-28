@@ -384,3 +384,6 @@ Contributions via Pull Requests or Issues are welcome!
 ## 📄 License
 
 [MIT License](./LICENSE)
+
+## Updates
+- App-level D1 encryption, announcements & migration admin, email sending API, UI tweaks.

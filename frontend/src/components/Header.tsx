@@ -77,6 +77,8 @@ const Header: React.FC<HeaderProps> = ({
               <span>邮</span>
             </span>
           </Link>
+          <Link to="/send-email" className="text-sm text-muted-foreground hover:text-primary">发信</Link>
+
           
           <div className="flex items-center bg-muted/60 rounded-xl px-3 py-1.5 shadow-sm">
             {mailbox ? (
