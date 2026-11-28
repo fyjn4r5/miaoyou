@@ -70,7 +70,8 @@ function luhnCheckSum(numStr: string): number {
 
 function generateExpiry(): string {
   const month = String(randomInt(1, 12)).padStart(2, "0");
-  const year = String(randomInt(26, 30));
+  const nowYear = new Date().getFullYear() % 100;
+  const year = String(randomInt(nowYear + 2, nowYear + 4));
   return `${month}/${year}`;
 }
 
