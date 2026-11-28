@@ -37,7 +37,7 @@ const SendEmailPage: React.FC = () => {
       <h1 className="text-2xl font-bold mb-4">发送邮件</h1>
       <div className="mb-4 text-sm text-muted-foreground space-y-1">
         <p>• 发件人必须是 Cloudflare 已验证的地址。</p>
-        <p>• 收件人可为站外邮箱，但需在 CF 中验证/授权。</p>
+        <p>• 收件箱地址需管理员在 Cloudflare 中验证后才能收到信。</p>
         <p>• 附件建议 ≤ 10MB。</p>
       </div>
       <form onSubmit={submit} className="space-y-3">
