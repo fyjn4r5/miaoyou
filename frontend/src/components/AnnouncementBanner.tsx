@@ -46,6 +46,11 @@ const AnnouncementBanner: React.FC = () => {
       if (readDismissed() === `${item.id}:${item.updatedAt}`) return;
       setAnnouncement(item);
       setVisible(true);
+      const timer = window.setTimeout(() => {
+        try { localStorage.setItem(DISMISS_STORAGE_KEY, `${item.id}:${item.updatedAt}`); } catch {}
+        setVisible(false);
+      }, 15000);
+      return () => window.clearTimeout(timer);
     });
 
     return () => {
