@@ -7,6 +7,7 @@ import InternalChatPage from './pages/InternalChatPage';
 import NotFoundPage from './pages/NotFoundPage';
 import AdminMigratePage from './pages/AdminMigratePage';
 import AdminNoticePage from './pages/AdminNoticePage';
+import SendEmailPage from './pages/SendEmailPage';
 import { MailboxProvider } from './contexts/MailboxContext';
 
 const App: React.FC = () => {
@@ -22,6 +23,7 @@ const App: React.FC = () => {
               <Route path="/internal-chat" element={<InternalChatPage />} />
               <Route path="/admin/migrate" element={<AdminMigratePage />} />
               <Route path="/admin/notice" element={<AdminNoticePage />} />
+              <Route path="/send-email" element={<SendEmailPage />} />
               <Route path="*" element={<NotFoundPage />} />
             </Route>
           </Routes>
