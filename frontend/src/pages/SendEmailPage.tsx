@@ -41,6 +41,7 @@ const SendEmailPage: React.FC = () => {
         <p>• 附件建议 ≤ 10MB。</p>
       </div>
       <form onSubmit={submit} className="space-y-3">
+        <input className="w-full border rounded p-2 bg-muted" value={from} readOnly placeholder="发件人 (当前账号)" />
         <input className="w-full border rounded p-2" placeholder="收件人" value={to} onChange={e=>setTo(e.target.value)} />
         <input className="w-full border rounded p-2" placeholder="主题" value={subject} onChange={e=>setSubject(e.target.value)} />
         <textarea className="w-full border rounded p-2" rows={6} placeholder="正文" value={text} onChange={e=>setText(e.target.value)} />
