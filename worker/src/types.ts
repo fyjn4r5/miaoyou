@@ -9,6 +9,10 @@ export interface Env {
   DB: D1Database;
   VITE_EMAIL_DOMAIN?: string;
   VITE_EXTERNAL_LINKS?: string;
+  // 应用层加密主密钥（>=16 字符），通过 wrangler secret 注入
+  MAIL_ENCRYPTION_KEY?: string;
+  // 历史数据加密迁移管理接口密钥
+  MIGRATION_SECRET?: string;
   AI: Ai;
   ASSETS?: Fetcher;
 }

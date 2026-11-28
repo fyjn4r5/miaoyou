@@ -20,6 +20,16 @@ import {
   getCurrentTimestamp, 
   calculateExpiryTimestamp 
 } from './utils';
+import {
+  addressHashVariants,
+  decryptAddress,
+  decryptText,
+  encryptText,
+  hashRateLimitKey,
+  isEncryptionEnabled,
+  normalizeAddress,
+  protectAddress,
+} from './crypto';
 
 // 附件分块大小（字节）
 const CHUNK_SIZE = 500000; // 约500KB
@@ -32,6 +42,12 @@ function toHex(bytes: Uint8Array): string {
   return [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+// 解密失败/缺少密钥时 crypto 返回的占位文本；迁移时必须跳过，避免把占位符重新加密覆盖原数据
+function isDecryptionFailure(value: string | null | undefined): boolean {
+  if (!value) return false;
+  return value.startsWith('[解密失败') || value.startsWith('[已加密数据') || value.startsWith('[已加密邮箱');
+}
+
 function hexToBytes(hex: string): Uint8Array {
   const clean = hex.replace(/[^0-9a-fA-F]/g, '');
   const out = new Uint8Array(clean.length / 2);
@@ -39,11 +55,6 @@ function hexToBytes(hex: string): Uint8Array {
     out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
-}
-
-/** 规范化邮箱地址：去空白并统一小写，防止大小写不一致导致匹配失败 */
-function normalizeAddress(address: string): string {
-  return address.trim().toLowerCase();
 }
 
 // 常数时间字符串比较（避免时序攻击）
@@ -66,7 +77,7 @@ async function hashPassword(password: string): Promise<string> {
     ['deriveBits']
   );
   const derived = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt: salt as BufferSource, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt: salt.buffer as ArrayBuffer, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
     importedKey,
     256
   );
@@ -93,7 +104,7 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
     ['deriveBits']
   );
   const derived = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt: salt as BufferSource, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt: salt.buffer as ArrayBuffer, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
     importedKey,
     256
   );
@@ -112,20 +123,93 @@ async function addColumnIfMissing(db: D1Database, table: string, column: string,
   }
 }
 
+interface MailboxRow {
+  id: string;
+  address: string;
+  address_hash?: string | null;
+  password: string;
+  created_at: number;
+  expires_at: number;
+  ip_address: string;
+  last_accessed: number;
+}
+
+/**
+ * 按地址查找邮箱行：
+ * 1. 优先使用 HMAC 盲索引（加密后的新数据）
+ * 2. 回退到明文地址（升级前创建的历史数据）
+ */
+async function findMailboxRow(db: D1Database, address: string): Promise<MailboxRow | null> {
+  const normalized = normalizeAddress(address);
+  const [hashV2, hashV1] = await addressHashVariants(normalized);
+  const columns = 'id, address, address_hash, password, created_at, expires_at, ip_address, last_accessed';
+
+  // 加密启用时同时查 v2/v1 盲索引，兼容迁移前写入的数据
+  if (hashV2 !== normalized || hashV1 !== normalized) {
+    const byHash = await db
+      .prepare(`SELECT ${columns} FROM mailboxes WHERE address_hash IN (?, ?)`)
+      .bind(hashV2, hashV1)
+      .first<MailboxRow>();
+    if (byHash) return byHash;
+  }
+
+  const legacy = await db
+    .prepare(`SELECT ${columns} FROM mailboxes WHERE address = ?`)
+    .bind(normalized)
+    .first<MailboxRow>();
+  return legacy || null;
+}
+
+/**
+ * 对历史明文邮箱地址做懒加密（读取/登录时顺带完成迁移）。
+ * @returns 解密后的明文地址
+ */
+async function ensureMailboxAddressEncrypted(db: D1Database, row: MailboxRow): Promise<string> {
+  const plain = await decryptAddress(row.address);
+  if (!isEncryptionEnabled() || !plain || isDecryptionFailure(plain)) {
+    return plain;
+  }
+
+  const { value, hash } = await protectAddress(plain);
+  if (row.address !== value || row.address_hash !== hash) {
+    try {
+      await db
+        .prepare(`UPDATE mailboxes SET address = ?, address_hash = ? WHERE id = ?`)
+        .bind(value, hash, row.id)
+        .run();
+      row.address = value;
+      row.address_hash = hash;
+    } catch (error) {
+      // 唯一索引冲突等异常不能影响正常登录：本次先按明文地址返回，留给迁移接口处理
+      console.error('[encrypt] 邮箱地址懒迁移失败:', row.id, error);
+    }
+  }
+  return plain;
+}
+
 /**
  * 初始化数据库
  * @param db 数据库实例
  */
 export async function initializeDatabase(db: D1Database): Promise<void> {
   try {
-    // 创建邮箱表
-    await db.exec(`CREATE TABLE IF NOT EXISTS mailboxes (id TEXT PRIMARY KEY, address TEXT UNIQUE NOT NULL, password TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, ip_address TEXT, last_accessed INTEGER NOT NULL);`);
+    // 创建邮箱表（address 存确定性密文，address_hash 存 HMAC 盲索引）
+    await db.exec(`CREATE TABLE IF NOT EXISTS mailboxes (id TEXT PRIMARY KEY, address TEXT UNIQUE NOT NULL, address_hash TEXT, password TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, ip_address TEXT, last_accessed INTEGER NOT NULL);`);
+    await addColumnIfMissing(db, 'mailboxes', 'address_hash', 'TEXT');
+    // [encrypt] 兼容早期旧库
+    await addColumnIfMissing(db, 'mailboxes', 'ip_address', 'TEXT');
+    await addColumnIfMissing(db, 'mailboxes', 'last_accessed', 'INTEGER DEFAULT 0');
     
     // 创建邮件表
     await db.exec(`CREATE TABLE IF NOT EXISTS emails (id TEXT PRIMARY KEY, mailbox_id TEXT NOT NULL, from_address TEXT NOT NULL, from_name TEXT, to_address TEXT NOT NULL, subject TEXT, text_content TEXT, html_content TEXT, received_at INTEGER NOT NULL, has_attachments BOOLEAN DEFAULT FALSE, is_read BOOLEAN DEFAULT FALSE, FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE);`);
+    await addColumnIfMissing(db, 'emails', 'from_hash', 'TEXT');
+    await addColumnIfMissing(db, 'emails', 'to_hash', 'TEXT');
     
     // 创建附件表
     await db.exec(`CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, email_id TEXT NOT NULL, filename TEXT NOT NULL, mime_type TEXT NOT NULL, content TEXT, size INTEGER NOT NULL, created_at INTEGER NOT NULL, is_large BOOLEAN DEFAULT FALSE, chunks_count INTEGER DEFAULT 0, FOREIGN KEY (email_id) REFERENCES emails(id) ON DELETE CASCADE);`);
+    // [encrypt] 兼容早期没有分块字段的旧库，避免加密迁移查询 is_large/chunks_count 时报错
+    await addColumnIfMissing(db, 'attachments', 'is_large', 'BOOLEAN DEFAULT FALSE');
+    await addColumnIfMissing(db, 'attachments', 'chunks_count', 'INTEGER DEFAULT 0');
     
     // 创建附件块表
     await db.exec(`CREATE TABLE IF NOT EXISTS attachment_chunks (id TEXT PRIMARY KEY, attachment_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, content TEXT NOT NULL, FOREIGN KEY (attachment_id) REFERENCES attachments(id) ON DELETE CASCADE);`);
@@ -144,11 +228,20 @@ export async function initializeDatabase(db: D1Database): Promise<void> {
     await addColumnIfMissing(db, 'chat_messages', 'peer_read_at', 'INTEGER DEFAULT 0');
     // [feat] 消息编辑：记录最后一次编辑时间，供对方增量轮询发现编辑
     await addColumnIfMissing(db, 'chat_messages', 'edited_at', 'INTEGER DEFAULT 0');
+    // [encrypt] 地址盲索引列：加密后仍可按地址等值查询
+    await addColumnIfMissing(db, 'chat_messages', 'from_hash', 'TEXT');
+    await addColumnIfMissing(db, 'chat_messages', 'to_hash', 'TEXT');
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_chat_messages_msg_key ON chat_messages(msg_key);`);
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_chat_messages_from ON chat_messages(from_address, mailbox_id);`);
+    await db.exec(`CREATE INDEX IF NOT EXISTS idx_chat_messages_from_hash ON chat_messages(from_hash, mailbox_id);`);
+    await db.exec(`CREATE INDEX IF NOT EXISTS idx_chat_messages_to_hash ON chat_messages(to_hash, mailbox_id);`);
     
     // [feat] 站内聊天附件表（与邮件附件分离），msg_key 为空表示已上传但未随消息发送
     await db.exec(`CREATE TABLE IF NOT EXISTS chat_attachments (id TEXT PRIMARY KEY, mailbox_id TEXT NOT NULL, msg_key TEXT, filename TEXT NOT NULL, mime_type TEXT NOT NULL, content TEXT, size INTEGER NOT NULL, is_large INTEGER DEFAULT 0, chunks_count INTEGER DEFAULT 0, created_at INTEGER NOT NULL);`);
+    // [encrypt] 兼容早期没有 msg_key / 分块字段的旧库
+    await addColumnIfMissing(db, 'chat_attachments', 'msg_key', 'TEXT');
+    await addColumnIfMissing(db, 'chat_attachments', 'is_large', 'INTEGER DEFAULT 0');
+    await addColumnIfMissing(db, 'chat_attachments', 'chunks_count', 'INTEGER DEFAULT 0');
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_chat_attachments_mailbox ON chat_attachments(mailbox_id);`);
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_chat_attachments_msg_key ON chat_attachments(msg_key);`);
     await db.exec(`CREATE TABLE IF NOT EXISTS chat_attachment_chunks (id TEXT PRIMARY KEY, attachment_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, content TEXT NOT NULL);`);
@@ -164,8 +257,16 @@ export async function initializeDatabase(db: D1Database): Promise<void> {
     await db.exec(`CREATE TABLE IF NOT EXISTS rate_events (ip TEXT, action TEXT, created_at INTEGER);`);
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_rate_events_key ON rate_events(ip, action, created_at);`);
     
+    // [encrypt] 迁移进度记录表（用于历史数据加密迁移）
+    await db.exec(`CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+    // [feat] 站点公告表（单条公告固定 id = 'current'，时间字段为秒级时间戳，0 表示不限）
+    await db.exec(`CREATE TABLE IF NOT EXISTS announcements (id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL, title_en TEXT, content_en TEXT, level TEXT DEFAULT 'info', is_active INTEGER DEFAULT 1, starts_at INTEGER DEFAULT 0, ends_at INTEGER DEFAULT 0, updated_at INTEGER NOT NULL);`);
+    // [encrypt] 迁移跳过记录表：解密失败的历史行无法自动迁移，记录后不再反复占用批次
+    await db.exec(`CREATE TABLE IF NOT EXISTS encryption_skipped (category TEXT NOT NULL, row_id TEXT NOT NULL, reason TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (category, row_id));`);
+
     // 创建索引
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_mailboxes_address ON mailboxes(address);`);
+    await db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mailboxes_address_hash ON mailboxes(address_hash);`);
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_mailboxes_expires_at ON mailboxes(expires_at);`);
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_emails_mailbox_id ON emails(mailbox_id);`);
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_emails_received_at ON emails(received_at);`);
@@ -178,11 +279,11 @@ export async function initializeDatabase(db: D1Database): Promise<void> {
     // [feat] 站内信：为对话按 peer 地址查询建立索引（from/to 双向，降低扫描行数）
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_emails_mailbox_peer ON emails(mailbox_id, from_address, received_at);`);
     await db.exec(`CREATE INDEX IF NOT EXISTS idx_emails_mailbox_to ON emails(mailbox_id, to_address, received_at);`);
+    await db.exec(`CREATE INDEX IF NOT EXISTS idx_emails_from_hash ON emails(from_hash, mailbox_id);`);
+    await db.exec(`CREATE INDEX IF NOT EXISTS idx_emails_to_hash ON emails(to_hash, mailbox_id);`);
 
-    // [fix] 将历史记录中的邮箱地址统一为小写，避免大小写不一致导致站内发信/登录鉴权失败
-    await db.exec(`UPDATE mailboxes SET address = lower(address) WHERE address <> lower(address);`);
-    await db.exec(`UPDATE chat_messages SET from_address = lower(from_address) WHERE from_address <> lower(from_address);`);
-    await db.exec(`UPDATE chat_messages SET to_address = lower(to_address) WHERE to_address <> lower(to_address);`);
+    // 注意：不要对 address / from_address / to_address 执行 lower() 等原地更新，
+    // 加密后的密文包含大小写字符，lower() 会破坏密文导致无法解密。
 
     console.log('数据库初始化成功');
   } catch (error) {
@@ -201,9 +302,10 @@ export async function initializeDatabase(db: D1Database): Promise<void> {
 export async function createMailbox(db: D1Database, params: CreateMailboxParams): Promise<Mailbox> {
   const now = getCurrentTimestamp();
   const hashedPassword = await hashPassword(params.password);
+  const protectedAddress = await protectAddress(params.address);
   const mailbox: Mailbox = {
     id: generateId(),
-    address: normalizeAddress(params.address),
+    address: protectedAddress.plain,
     password: hashedPassword,
     createdAt: now,
     expiresAt: calculateExpiryTimestamp(params.expiresInHours),
@@ -211,7 +313,7 @@ export async function createMailbox(db: D1Database, params: CreateMailboxParams)
     lastAccessed: now,
   };
   
-  await db.prepare(`INSERT INTO mailboxes (id, address, password, created_at, expires_at, ip_address, last_accessed) VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(mailbox.id, mailbox.address, mailbox.password, mailbox.createdAt, mailbox.expiresAt, mailbox.ipAddress, mailbox.lastAccessed).run();
+  await db.prepare(`INSERT INTO mailboxes (id, address, address_hash, password, created_at, expires_at, ip_address, last_accessed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(mailbox.id, protectedAddress.value, protectedAddress.hash, mailbox.password, mailbox.createdAt, mailbox.expiresAt, mailbox.ipAddress, mailbox.lastAccessed).run();
   
   return mailbox;
 }
@@ -224,21 +326,22 @@ export async function createMailbox(db: D1Database, params: CreateMailboxParams)
  */
 export async function getMailbox(db: D1Database, address: string): Promise<Mailbox | null> {
   const now = getCurrentTimestamp();
-  const normalized = normalizeAddress(address);
-  const result = await db.prepare(`SELECT id, address, password, created_at, expires_at, ip_address, last_accessed FROM mailboxes WHERE address = ?`).bind(normalized).first();
+  const result = await findMailboxRow(db, address);
   
   if (!result) return null;
+
+  const plainAddress = await ensureMailboxAddressEncrypted(db, result);
   
   // 更新最后访问时间
   await db.prepare(`UPDATE mailboxes SET last_accessed = ? WHERE id = ?`).bind(now, result.id).run();
   
   return {
-    id: result.id as string,
-    address: result.address as string,
-    password: result.password as string,
-    createdAt: result.created_at as number,
-    expiresAt: result.expires_at as number,
-    ipAddress: result.ip_address as string,
+    id: result.id,
+    address: plainAddress,
+    password: result.password,
+    createdAt: result.created_at,
+    expiresAt: result.expires_at,
+    ipAddress: result.ip_address,
     lastAccessed: now,
   };
 }
@@ -250,7 +353,7 @@ export async function getMailbox(db: D1Database, address: string): Promise<Mailb
  * @returns 邮箱ID或null
  */
 export async function getMailboxId(db: D1Database, address: string): Promise<string | null> {
-  const result = await db.prepare(`SELECT id FROM mailboxes WHERE address = ?`).bind(normalizeAddress(address)).first<{ id: string }>();
+  const result = await findMailboxRow(db, address);
   return result?.id || null;
 }
 
@@ -263,11 +366,11 @@ export async function getMailboxId(db: D1Database, address: string): Promise<str
  */
 export async function loginMailbox(db: D1Database, address: string, password: string): Promise<Mailbox | null> {
   const now = getCurrentTimestamp();
-  const result = await db.prepare(`SELECT id, address, password, created_at, expires_at, ip_address, last_accessed FROM mailboxes WHERE address = ?`).bind(address).first();
+  const result = await findMailboxRow(db, address);
   
   if (!result) return null;
 
-  const storedPassword = result.password as string;
+  const storedPassword = result.password;
   const passwordMatches = await verifyPassword(password, storedPassword);
   if (!passwordMatches) return null;
 
@@ -276,17 +379,19 @@ export async function loginMailbox(db: D1Database, address: string, password: st
     const hashedPassword = await hashPassword(password);
     await db.prepare(`UPDATE mailboxes SET password = ? WHERE id = ?`).bind(hashedPassword, result.id).run();
   }
+
+  const plainAddress = await ensureMailboxAddressEncrypted(db, result);
   
   // 更新最后访问时间
   await db.prepare(`UPDATE mailboxes SET last_accessed = ? WHERE id = ?`).bind(now, result.id).run();
   
   return {
-    id: result.id as string,
-    address: result.address as string,
+    id: result.id,
+    address: plainAddress,
     password: storedPassword,
-    createdAt: result.created_at as number,
-    expiresAt: result.expires_at as number,
-    ipAddress: result.ip_address as string,
+    createdAt: result.created_at,
+    expiresAt: result.expires_at,
+    ipAddress: result.ip_address,
     lastAccessed: now,
   };
 }
@@ -303,14 +408,14 @@ export async function getMailboxes(db: D1Database, ipAddress: string): Promise<O
   
   if (!results.results) return [];
   
-  return results.results.map(result => ({
+  return Promise.all(results.results.map(async result => ({
     id: result.id as string,
-    address: result.address as string,
+    address: await decryptAddress(result.address as string),
     createdAt: result.created_at as number,
     expiresAt: result.expires_at as number,
     ipAddress: result.ip_address as string,
     lastAccessed: result.last_accessed as number,
-  }));
+  })));
 }
 
 /**
@@ -320,7 +425,10 @@ export async function getMailboxes(db: D1Database, ipAddress: string): Promise<O
  */
 export async function deleteMailbox(db: D1Database, address: string): Promise<void> {
   // [feat] 由于外键设置了 ON DELETE CASCADE，直接删除邮箱即可级联删除相关邮件和附件
-  await db.prepare(`DELETE FROM mailboxes WHERE address = ?`).bind(address).run();
+  const normalized = normalizeAddress(address);
+  const [hashV2, hashV1] = await addressHashVariants(normalized);
+  // 同时兼容 v2/v1 密文数据和升级前的明文数据
+  await db.prepare(`DELETE FROM mailboxes WHERE address_hash IN (?, ?) OR address = ?`).bind(hashV2, hashV1, normalized).run();
 }
 
 /**
@@ -439,10 +547,22 @@ export async function saveEmail(db: D1Database, params: SaveEmailParams): Promis
       isRead: false,
       isInternal: params.isInternal || false,
     };
+
+    // [encrypt] 地址使用确定性加密 + 盲索引；正文/主题使用随机 IV 的 AES-GCM
+    const [from, to, fromName, subject, textContent, htmlContent] = await Promise.all([
+      protectAddress(params.fromAddress || ''),
+      protectAddress(params.toAddress || ''),
+      encryptText(params.fromName || ''),
+      encryptText(params.subject || ''),
+      encryptText(params.textContent || ''),
+      encryptText(params.htmlContent || ''),
+    ]);
     
     console.log('准备插入邮件:', email.id);
     
-    await db.prepare(`INSERT INTO emails (id, mailbox_id, from_address, from_name, to_address, subject, text_content, html_content, received_at, has_attachments, is_read, is_internal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(email.id, email.mailboxId, email.fromAddress, email.fromName, email.toAddress, email.subject, email.textContent, email.htmlContent, email.receivedAt, email.hasAttachments ? 1 : 0, email.isRead ? 1 : 0, email.isInternal ? 1 : 0).run();
+    await db.prepare(`INSERT INTO emails (id, mailbox_id, from_address, from_hash, from_name, to_address, to_hash, subject, text_content, html_content, received_at, has_attachments, is_read, is_internal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(email.id, email.mailboxId, from.value, from.hash, fromName, to.value, to.hash, subject, textContent, htmlContent, email.receivedAt, email.hasAttachments ? 1 : 0, email.isRead ? 1 : 0, email.isInternal ? 1 : 0)
+      .run();
     
     console.log('邮件保存成功:', email.id);
     
@@ -465,14 +585,20 @@ export async function saveAttachment(db: D1Database, params: SaveAttachmentParam
     
     const now = getCurrentTimestamp();
     const attachmentId = generateId();
+
+    // [encrypt] 附件内容整体加密后再分块；文件名同样加密，D1 中看不到原始文件名
+    const [encryptedContent, encryptedFilename] = await Promise.all([
+      encryptText(params.content),
+      encryptText(params.filename),
+    ]);
     
     // 检查附件大小，决定是否需要分块存储
-    const isLarge = params.content.length > CHUNK_SIZE;
+    const isLarge = encryptedContent.length > CHUNK_SIZE;
     console.log(`附件大小: ${params.content.length} 字节, 是否为大型附件: ${isLarge}`);
     
     if (isLarge) {
       // 大型附件，需要分块存储
-      const contentLength = params.content.length;
+      const contentLength = encryptedContent.length;
       const chunksCount = Math.ceil(contentLength / CHUNK_SIZE);
       console.log(`将附件分为 ${chunksCount} 块存储`);
       
@@ -489,19 +615,19 @@ export async function saveAttachment(db: D1Database, params: SaveAttachmentParam
         chunksCount: chunksCount
       };
       
-      // 插入附件记录
-      await db.prepare(`INSERT INTO attachments (id, email_id, filename, mime_type, content, size, created_at, is_large, chunks_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(attachment.id, attachment.emailId, attachment.filename, attachment.mimeType, attachment.content, attachment.size, attachment.createdAt, attachment.isLarge ? 1 : 0, attachment.chunksCount).run();
-      
-      // 分块存储附件内容
+      // [atomic] 主表记录与所有分块放进同一个 batch，避免中途失败留下不完整附件
+      const statements: ReturnType<D1Database['prepare']>[] = [
+        db.prepare(`INSERT INTO attachments (id, email_id, filename, mime_type, content, size, created_at, is_large, chunks_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(attachment.id, attachment.emailId, encryptedFilename, attachment.mimeType, attachment.content, attachment.size, attachment.createdAt, attachment.isLarge ? 1 : 0, attachment.chunksCount),
+      ];
       for (let i = 0; i < chunksCount; i++) {
         const start = i * CHUNK_SIZE;
         const end = Math.min(start + CHUNK_SIZE, contentLength);
-        const chunkContent = params.content.substring(start, end);
-        const chunkId = generateId();
-        
-        await db.prepare(`INSERT INTO attachment_chunks (id, attachment_id, chunk_index, content) VALUES (?, ?, ?, ?)`).bind(chunkId, attachment.id, i, chunkContent).run();
-        console.log(`保存附件块 ${i+1}/${chunksCount}`);
+        const chunkContent = encryptedContent.substring(start, end);
+        statements.push(
+          db.prepare(`INSERT INTO attachment_chunks (id, attachment_id, chunk_index, content) VALUES (?, ?, ?, ?)`).bind(generateId(), attachment.id, i, chunkContent)
+        );
       }
+      await db.batch(statements);
       
       console.log('大型附件保存成功:', attachment.id);
       return attachment;
@@ -519,7 +645,7 @@ export async function saveAttachment(db: D1Database, params: SaveAttachmentParam
         chunksCount: 0
       };
       
-      await db.prepare(`INSERT INTO attachments (id, email_id, filename, mime_type, content, size, created_at, is_large, chunks_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(attachment.id, attachment.emailId, attachment.filename, attachment.mimeType, attachment.content, attachment.size, attachment.createdAt, attachment.isLarge ? 1 : 0, attachment.chunksCount).run();
+      await db.prepare(`INSERT INTO attachments (id, email_id, filename, mime_type, content, size, created_at, is_large, chunks_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(attachment.id, attachment.emailId, encryptedFilename, attachment.mimeType, encryptedContent, attachment.size, attachment.createdAt, attachment.isLarge ? 1 : 0, attachment.chunksCount).run();
       
       console.log('小型附件保存成功:', attachment.id);
       return attachment;
@@ -541,18 +667,18 @@ export async function getEmails(db: D1Database, mailboxId: string): Promise<Emai
   
   if (!results.results) return [];
   
-  return results.results.map(result => ({
+  return Promise.all(results.results.map(async result => ({
     id: result.id as string,
     mailboxId: result.mailbox_id as string,
-    fromAddress: result.from_address as string,
-    fromName: result.from_name as string,
-    toAddress: result.to_address as string,
-    subject: result.subject as string,
+    fromAddress: await decryptAddress(result.from_address as string),
+    fromName: await decryptText(result.from_name as string),
+    toAddress: await decryptAddress(result.to_address as string),
+    subject: await decryptText(result.subject as string),
     receivedAt: result.received_at as number,
     hasAttachments: !!result.has_attachments,
     isRead: !!result.is_read,
     isInternal: !!result.is_internal,
-  }));
+  })));
 }
 
 /**
@@ -572,12 +698,12 @@ export async function getEmail(db: D1Database, id: string): Promise<Email | null
   return {
     id: result.id as string,
     mailboxId: result.mailbox_id as string,
-    fromAddress: result.from_address as string,
-    fromName: result.from_name as string,
-    toAddress: result.to_address as string,
-    subject: result.subject as string,
-    textContent: result.text_content as string,
-    htmlContent: result.html_content as string,
+    fromAddress: await decryptAddress(result.from_address as string),
+    fromName: await decryptText(result.from_name as string),
+    toAddress: await decryptAddress(result.to_address as string),
+    subject: await decryptText(result.subject as string),
+    textContent: await decryptText(result.text_content as string),
+    htmlContent: await decryptText(result.html_content as string),
     receivedAt: result.received_at as number,
     hasAttachments: !!result.has_attachments,
     isRead: true,
@@ -608,7 +734,8 @@ export async function getAttachmentMailboxId(db: D1Database, attachmentId: strin
  */
 export async function getMailboxAddressById(db: D1Database, mailboxId: string): Promise<string | null> {
   const result = await db.prepare(`SELECT address FROM mailboxes WHERE id = ?`).bind(mailboxId).first<{ address: string }>();
-  return result?.address || null;
+  if (!result?.address) return null;
+  return decryptAddress(result.address);
 }
 
 /**
@@ -640,16 +767,16 @@ export async function getAttachments(db: D1Database, emailId: string): Promise<A
   
   if (!results.results) return [];
   
-  return results.results.map(result => ({
+  return Promise.all(results.results.map(async result => ({
     id: result.id as string,
     emailId: result.email_id as string,
-    filename: result.filename as string,
+    filename: await decryptText(result.filename as string),
     mimeType: result.mime_type as string,
     size: result.size as number,
     createdAt: result.created_at as number,
     isLarge: !!result.is_large,
     chunksCount: result.chunks_count as number
-  }));
+  })));
 }
 
 /**
@@ -666,7 +793,7 @@ export async function getAttachment(db: D1Database, id: string): Promise<Attachm
   const isLarge = !!result.is_large;
   let content = result.content as string;
   
-  // 如果是大型附件，需要从块表中获取内容
+  // 如果是大型附件，需要从块表中获取内容（分块可能是加密后的密文，拼接后再解密）
   if (isLarge) {
     const chunksCount = result.chunks_count as number;
     content = await getAttachmentContent(db, id, chunksCount);
@@ -675,9 +802,9 @@ export async function getAttachment(db: D1Database, id: string): Promise<Attachm
   return {
     id: result.id as string,
     emailId: result.email_id as string,
-    filename: result.filename as string,
+    filename: await decryptText(result.filename as string),
     mimeType: result.mime_type as string,
-    content: content,
+    content: await decryptText(content),
     size: result.size as number,
     createdAt: result.created_at as number,
     isLarge: isLarge,
@@ -815,15 +942,23 @@ export async function sendInternalMessage(
     ).bind(msgKey, ...attachmentIds, fromMailbox.id).run();
   }
 
-  // 两条写入合并在一次 batch 中，降低 D1 事务开销
-  await db.batch([
-    db.prepare(`INSERT INTO chat_messages (id, mailbox_id, from_address, from_name, to_address, content, created_at, is_read, read_at, msg_key, peer_read, peer_read_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(senderId, fromMailbox.id, fromMailbox.address, fromName, toMailbox.address, content, now, 1, 0, msgKey, 0, 0),
-    db.prepare(`INSERT INTO chat_messages (id, mailbox_id, from_address, from_name, to_address, content, created_at, is_read, read_at, msg_key, peer_read, peer_read_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(receiverId, toMailbox.id, fromMailbox.address, fromName, toMailbox.address, content, now, 0, 0, msgKey, 0, 0),
+  // [encrypt] 地址使用确定性加密 + 盲索引；消息内容/发件人名使用 AES-GCM
+  const [from, to, encryptedName, encryptedContent] = await Promise.all([
+    protectAddress(fromMailbox.address),
+    protectAddress(toMailbox.address),
+    encryptText(fromName || ''),
+    encryptText(content || ''),
   ]);
 
-  console.log(`站内消息发送成功: ${fromMailbox.address} -> ${toMailbox.address}`);
+  // 两条写入合并在一次 batch 中，降低 D1 事务开销
+  await db.batch([
+    db.prepare(`INSERT INTO chat_messages (id, mailbox_id, from_address, from_hash, from_name, to_address, to_hash, content, created_at, is_read, read_at, msg_key, peer_read, peer_read_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(senderId, fromMailbox.id, from.value, from.hash, encryptedName, to.value, to.hash, encryptedContent, now, 1, 0, msgKey, 0, 0),
+    db.prepare(`INSERT INTO chat_messages (id, mailbox_id, from_address, from_hash, from_name, to_address, to_hash, content, created_at, is_read, read_at, msg_key, peer_read, peer_read_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(receiverId, toMailbox.id, from.value, from.hash, encryptedName, to.value, to.hash, encryptedContent, now, 0, 0, msgKey, 0, 0),
+  ]);
+
+  console.log(`站内消息发送成功: ${msgKey}`);
   const attachments = Array.from((await getChatAttachmentsByMsgKeys(db, [msgKey])).values()).flat();
   return {
     id: senderId,
@@ -870,15 +1005,21 @@ let rows: Array<{
     edited_at: number;
   }> = [];
 
+  // [encrypt] 地址列存密文，用盲索引匹配；同时保留明文匹配以兼容历史数据
+  // v2/v1 双盲索引：迁移前写入的 v1 数据也能查到
+  const [peerHashV2, peerHashV1] = await addressHashVariants(peerAddress);
+  const peerPlain = normalizeAddress(peerAddress);
+  const peerWhere = `(from_hash IN (?, ?) OR to_hash IN (?, ?) OR from_address = ? OR to_address = ?)`;
+
   if (since > 0) {
     // 增量轮询：新消息（created_at >= since）或该时间段内被编辑的消息（edited_at >= since）都会返回，客户端按 id 合并
     const res = await db.prepare(`
       SELECT id, from_address, from_name, to_address, content, created_at, is_read, read_at, msg_key, peer_read, peer_read_at, edited_at
       FROM chat_messages
-      WHERE mailbox_id = ? AND (from_address = ? OR to_address = ?) AND (created_at >= ? OR edited_at >= ?)
+      WHERE mailbox_id = ? AND ${peerWhere} AND (created_at >= ? OR edited_at >= ?)
       ORDER BY created_at ASC
       LIMIT ?
-    `).bind(mailboxId, peerAddress, peerAddress, since, since, limit).all<{
+    `).bind(mailboxId, peerHashV2, peerHashV1, peerHashV2, peerHashV1, peerPlain, peerPlain, since, since, limit).all<{
       id: string;
       from_address: string;
       from_name: string;
@@ -898,10 +1039,10 @@ let rows: Array<{
     const res = await db.prepare(`
       SELECT id, from_address, from_name, to_address, content, created_at, is_read, read_at, msg_key, peer_read, peer_read_at, edited_at
       FROM chat_messages
-      WHERE mailbox_id = ? AND (from_address = ? OR to_address = ?)
+      WHERE mailbox_id = ? AND ${peerWhere}
       ORDER BY created_at DESC
       LIMIT ?
-    `).bind(mailboxId, peerAddress, peerAddress, limit).all<{
+    `).bind(mailboxId, peerHashV2, peerHashV1, peerHashV2, peerHashV1, peerPlain, peerPlain, limit).all<{
       id: string;
       from_address: string;
       from_name: string;
@@ -926,13 +1067,13 @@ let rows: Array<{
     ? await getChatAttachmentsByMsgKeys(db, keys)
     : new Map<string, ChatAttachmentListItem[]>();
 
-  return rows.map(r => ({
+  return Promise.all(rows.map(async r => ({
     id: r.id,
-    fromAddress: r.from_address,
-    toAddress: r.to_address,
-    fromName: r.from_name || '',
+    fromAddress: await decryptAddress(r.from_address),
+    toAddress: await decryptAddress(r.to_address),
+    fromName: await decryptText(r.from_name || ''),
     subject: '',
-    textContent: r.content || '',
+    textContent: await decryptText(r.content || ''),
     receivedAt: r.created_at,
     isRead: !!r.is_read,
     readAt: r.read_at || 0,
@@ -941,7 +1082,7 @@ let rows: Array<{
     peerRead: r.msg_key ? !!r.peer_read : false,
     peerReadAt: r.peer_read_at || 0,
     attachments: (r.msg_key && attachmentMap.get(r.msg_key)) || [],
-  }));
+  })));
 }
 
 /**
@@ -987,14 +1128,20 @@ export async function editInternalMessage(
   newContent: string
 ): Promise<ChatMessage | null> {
   // 必须存在"我发给该对方"的副本，才是可编辑的本人消息
+  const [myHashV2, myHashV1] = await addressHashVariants(address);
+  const [peerHashV2, peerHashV1] = await addressHashVariants(peerAddress);
+  const myPlain = normalizeAddress(address);
+  const peerPlain = normalizeAddress(peerAddress);
   const own = await db.prepare(
-    `SELECT 1 AS x FROM chat_messages WHERE msg_key = ? AND mailbox_id = ? AND from_address = ? AND to_address = ? LIMIT 1`
-  ).bind(msgKey, mailboxId, address, peerAddress).first();
+    `SELECT 1 AS x FROM chat_messages WHERE msg_key = ? AND mailbox_id = ? AND ` +
+    `((from_hash IN (?, ?) AND to_hash IN (?, ?)) OR (from_address = ? AND to_address = ?)) LIMIT 1`
+  ).bind(msgKey, mailboxId, myHashV2, myHashV1, peerHashV2, peerHashV1, myPlain, peerPlain).first();
   if (!own) return null;
 
   const now = getCurrentTimestamp();
+  const encryptedContent = await encryptText(newContent);
   await db.prepare(`UPDATE chat_messages SET content = ?, edited_at = ? WHERE msg_key = ?`)
-    .bind(newContent, now, msgKey).run();
+    .bind(encryptedContent, now, msgKey).run();
 
   const row = await db.prepare(
     `SELECT id, from_address, from_name, to_address, content, created_at, is_read, read_at, msg_key, peer_read, peer_read_at, edited_at
@@ -1009,11 +1156,11 @@ export async function editInternalMessage(
   const attachmentMap = await getChatAttachmentsByMsgKeys(db, [msgKey]);
   return {
     id: row.id,
-    fromAddress: row.from_address,
-    toAddress: row.to_address,
-    fromName: row.from_name || '',
+    fromAddress: await decryptAddress(row.from_address),
+    toAddress: await decryptAddress(row.to_address),
+    fromName: await decryptText(row.from_name || ''),
     subject: '',
-    textContent: row.content || '',
+    textContent: await decryptText(row.content || ''),
     receivedAt: row.created_at,
     isRead: !!row.is_read,
     readAt: row.read_at || 0,
@@ -1041,9 +1188,14 @@ export async function deleteChatMessage(
   peerAddress: string,
   msgKey: string
 ): Promise<boolean> {
+  const [myHashV2, myHashV1] = await addressHashVariants(address);
+  const [peerHashV2, peerHashV1] = await addressHashVariants(peerAddress);
+  const myPlain = normalizeAddress(address);
+  const peerPlain = normalizeAddress(peerAddress);
   const own = await db.prepare(
-    `SELECT 1 AS x FROM chat_messages WHERE msg_key = ? AND mailbox_id = ? AND from_address = ? AND to_address = ? LIMIT 1`
-  ).bind(msgKey, mailboxId, address, peerAddress).first();
+    `SELECT 1 AS x FROM chat_messages WHERE msg_key = ? AND mailbox_id = ? AND ` +
+    `((from_hash IN (?, ?) AND to_hash IN (?, ?)) OR (from_address = ? AND to_address = ?)) LIMIT 1`
+  ).bind(msgKey, mailboxId, myHashV2, myHashV1, peerHashV2, peerHashV1, myPlain, peerPlain).first();
   if (!own) return false;
 
   await deleteChatAttachmentsByMsgKeys(db, [msgKey]);
@@ -1078,26 +1230,33 @@ export async function deleteInternalMessages(
 ): Promise<number> {
   // 双方各自删除 from/to 与双方匹配的站内消息
   const timeCond = afterTs > 0 ? ` AND created_at >= ${afterTs}` : '';
+  const [myHashV2, myHashV1] = await addressHashVariants(myAddress);
+  const [peerHashV2, peerHashV1] = await addressHashVariants(peerAddress);
+  const myPlain = normalizeAddress(myAddress);
+  const peerPlain = normalizeAddress(peerAddress);
+  // 同时匹配加密数据（v2/v1 双盲索引）和历史明文数据
+  const pairWhere = `((from_hash IN (?, ?) AND to_hash IN (?, ?)) OR (from_hash IN (?, ?) AND to_hash IN (?, ?))
+    OR (from_address = ? AND to_address = ?) OR (from_address = ? AND to_address = ?))`;
 
   // 先收集匹配的 msg_key，连带清理聊天附件（双方副本共用 msg_key，一次删除即覆盖双方）
   const keysRes = await db.prepare(`
     SELECT DISTINCT msg_key FROM chat_messages
-    WHERE msg_key IS NOT NULL AND mailbox_id = ? AND ((from_address = ? AND to_address = ?) OR (from_address = ? AND to_address = ?))${timeCond}
-  `).bind(myId, myAddress, peerAddress, peerAddress, myAddress).all<{ msg_key: string }>();
+    WHERE msg_key IS NOT NULL AND mailbox_id = ? AND ${pairWhere}${timeCond}
+  `).bind(myId, myHashV2, myHashV1, peerHashV2, peerHashV1, peerHashV2, peerHashV1, myHashV2, myHashV1, myPlain, peerPlain, peerPlain, myPlain).all<{ msg_key: string }>();
   await deleteChatAttachmentsByMsgKeys(db, (keysRes.results || []).map(r => r.msg_key));
 
   const myRes = await db.prepare(`
     DELETE FROM chat_messages
-    WHERE mailbox_id = ? AND ((from_address = ? AND to_address = ?) OR (from_address = ? AND to_address = ?))${timeCond}
-  `).bind(myId, myAddress, peerAddress, peerAddress, myAddress).run();
+    WHERE mailbox_id = ? AND ${pairWhere}${timeCond}
+  `).bind(myId, myHashV2, myHashV1, peerHashV2, peerHashV1, peerHashV2, peerHashV1, myHashV2, myHashV1, myPlain, peerPlain, peerPlain, myPlain).run();
 
   const peerRes = await db.prepare(`
     DELETE FROM chat_messages
-    WHERE mailbox_id = ? AND ((from_address = ? AND to_address = ?) OR (from_address = ? AND to_address = ?))${timeCond}
-  `).bind(peerId, myAddress, peerAddress, peerAddress, myAddress).run();
+    WHERE mailbox_id = ? AND ${pairWhere}${timeCond}
+  `).bind(peerId, myHashV2, myHashV1, peerHashV2, peerHashV1, peerHashV2, peerHashV1, myHashV2, myHashV1, myPlain, peerPlain, peerPlain, myPlain).run();
 
   const deleted = (myRes.meta?.changes || 0) + (peerRes.meta?.changes || 0);
-  console.log(`清理站内聊天记录: ${deleted} 条（${myAddress} <-> ${peerAddress}${afterTs > 0 ? `, 自 ${afterTs} 起` : ', 全部'}）`);
+  console.log(`清理站内聊天记录: ${deleted} 条（${myId} <-> ${peerId}${afterTs > 0 ? `, 自 ${afterTs} 起` : ', 全部'}）`);
   return deleted;
 }
 
@@ -1127,18 +1286,24 @@ export async function getChatConversations(
     content: string;
     created_at: number;
   }>();
-  const rows = res.results || [];
+  const rows = await Promise.all((res.results || []).map(async r => ({
+    fromAddress: await decryptAddress(r.from_address),
+    toAddress: await decryptAddress(r.to_address),
+    content: await decryptText(r.content),
+    createdAt: r.created_at,
+  })));
+  const myPlain = normalizeAddress(myAddress);
 
   const latest = new Map<string, { lastMessage: string; lastAt: number }>();
   for (const r of rows) {
-    const peer = r.from_address === myAddress ? r.to_address : r.from_address;
-    if (!peer || peer === myAddress) continue;
+    const peer = r.fromAddress === myPlain ? r.toAddress : r.fromAddress;
+    if (!peer || peer === myPlain) continue;
     if (!latest.has(peer)) {
-      latest.set(peer, { lastMessage: r.content || '', lastAt: r.created_at });
+      latest.set(peer, { lastMessage: r.content || '', lastAt: r.createdAt });
     }
   }
 
-  // 对方发来的未读数
+  // 对方发来的未读数（加密后同一地址密文相同，GROUP BY 仍然有效）
   const unreadRes = await db.prepare(`
     SELECT from_address, COUNT(*) AS cnt
     FROM chat_messages
@@ -1147,7 +1312,9 @@ export async function getChatConversations(
   `).bind(mailboxId).all<{ from_address: string; cnt: number }>();
   const unreadMap = new Map<string, number>();
   for (const u of unreadRes.results || []) {
-    unreadMap.set(u.from_address, u.cnt);
+    // 迁移期间同一地址可能同时存在 v1/v2 两种密文，按解密后的地址累加而不是覆盖
+    const peer = await decryptAddress(u.from_address);
+    unreadMap.set(peer, (unreadMap.get(peer) || 0) + u.cnt);
   }
 
   const conversations: ChatConversation[] = [...latest.entries()].map(([peer, info]) => ({
@@ -1169,8 +1336,10 @@ export async function getChatConversations(
  */
 export async function markChatRead(db: D1Database, mailboxId: string, peerAddress: string): Promise<void> {
   const now = getCurrentTimestamp();
-  await db.prepare(`UPDATE chat_messages SET is_read = 1, read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END WHERE mailbox_id = ? AND from_address = ? AND is_read = 0`)
-    .bind(now, mailboxId, peerAddress).run();
+  const [peerHashV2, peerHashV1] = await addressHashVariants(peerAddress);
+  const peerPlain = normalizeAddress(peerAddress);
+  await db.prepare(`UPDATE chat_messages SET is_read = 1, read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END WHERE mailbox_id = ? AND (from_hash IN (?, ?) OR from_address = ?) AND is_read = 0`)
+    .bind(now, mailboxId, peerHashV2, peerHashV1, peerPlain).run();
 }
 
 /**
@@ -1209,22 +1378,34 @@ export async function saveChatAttachment(
   const now = getCurrentTimestamp();
   const attachmentId = generateId();
   const cleanFilename = params.filename.replace(/[\\\/\r\n]/g, '').slice(0, 200) || 'attachment';
-  const isLarge = params.content.length > CHUNK_SIZE;
+
+  // [encrypt] 附件内容与文件名加密后再入库
+  const [encryptedContent, encryptedFilename] = await Promise.all([
+    encryptText(params.content),
+    encryptText(cleanFilename),
+  ]);
+  const isLarge = encryptedContent.length > CHUNK_SIZE;
 
   if (isLarge) {
-    const contentLength = params.content.length;
+    const contentLength = encryptedContent.length;
     const chunksCount = Math.ceil(contentLength / CHUNK_SIZE);
-    await db.prepare(`INSERT INTO chat_attachments (id, mailbox_id, msg_key, filename, mime_type, content, size, is_large, chunks_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(attachmentId, mailboxId, null, cleanFilename, params.mimeType, '', params.size, 1, chunksCount, now).run();
+    // [atomic] 主表记录与所有分块放在同一个 batch，避免中途失败留下不完整附件
+    const statements: ReturnType<D1Database['prepare']>[] = [
+      db.prepare(`INSERT INTO chat_attachments (id, mailbox_id, msg_key, filename, mime_type, content, size, is_large, chunks_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(attachmentId, mailboxId, null, encryptedFilename, params.mimeType, '', params.size, 1, chunksCount, now),
+    ];
     for (let i = 0; i < chunksCount; i++) {
       const start = i * CHUNK_SIZE;
       const end = Math.min(start + CHUNK_SIZE, contentLength);
-      await db.prepare(`INSERT INTO chat_attachment_chunks (id, attachment_id, chunk_index, content) VALUES (?, ?, ?, ?)`)
-        .bind(generateId(), attachmentId, i, params.content.substring(start, end)).run();
+      statements.push(
+        db.prepare(`INSERT INTO chat_attachment_chunks (id, attachment_id, chunk_index, content) VALUES (?, ?, ?, ?)`)
+          .bind(generateId(), attachmentId, i, encryptedContent.substring(start, end))
+      );
     }
+    await db.batch(statements);
   } else {
     await db.prepare(`INSERT INTO chat_attachments (id, mailbox_id, msg_key, filename, mime_type, content, size, is_large, chunks_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(attachmentId, mailboxId, null, cleanFilename, params.mimeType, params.content, params.size, 0, 0, now).run();
+      .bind(attachmentId, mailboxId, null, encryptedFilename, params.mimeType, encryptedContent, params.size, 0, 0, now).run();
   }
 
   return { id: attachmentId, filename: cleanFilename, mimeType: params.mimeType, size: params.size };
@@ -1248,7 +1429,7 @@ export async function getChatAttachmentsByMsgKeys(
   ).bind(...msgKeys).all<{ id: string; filename: string; mime_type: string; size: number; msg_key: string }>();
   for (const r of res.results || []) {
     const list = map.get(r.msg_key) || [];
-    list.push({ id: r.id, filename: r.filename, mimeType: r.mime_type, size: r.size });
+    list.push({ id: r.id, filename: await decryptText(r.filename), mimeType: r.mime_type, size: r.size });
     map.set(r.msg_key, list);
   }
   return map;
@@ -1279,9 +1460,9 @@ export async function getChatAttachment(db: D1Database, id: string): Promise<Cha
     id: result.id as string,
     mailboxId: result.mailbox_id as string,
     msgKey: (result.msg_key as string) || null,
-    filename: result.filename as string,
+    filename: await decryptText(result.filename as string),
     mimeType: result.mime_type as string,
-    content,
+    content: await decryptText(content),
     size: result.size as number,
     createdAt: result.created_at as number,
   };
@@ -1348,18 +1529,21 @@ export async function syncChatReadStatus(
   const due = now - lastSync >= HOUR;
   const syncAt = due ? now : lastSync;
 
+  const [myHashV2, myHashV1] = await addressHashVariants(myAddress);
+  const myPlain = normalizeAddress(myAddress);
+
   if (due) {
     // 1. 上报：把我已打开/已读的消息标记为已读并记录时间
     if (reportedReadIds.length > 0) {
       await markChatMessagesRead(db, myId, reportedReadIds, now);
     }
 
-    // 2. 下载：对方副本中标记已读的消息回填到我方副本（有索引(from_address, mailbox_id)、(msg_key)）
+    // 2. 下载：对方副本中标记已读的消息回填到我方副本（有索引(from_hash, mailbox_id)、(msg_key)）
     const receivers = await db.prepare(`
       SELECT msg_key, to_address AS peer, read_at
       FROM chat_messages
-      WHERE from_address = ? AND mailbox_id != ? AND is_read = 1 AND msg_key IS NOT NULL
-    `).bind(myAddress, myId).all<{ msg_key: string; peer: string; read_at: number }>();
+      WHERE (from_hash IN (?, ?) OR from_address = ?) AND mailbox_id != ? AND is_read = 1 AND msg_key IS NOT NULL
+    `).bind(myHashV2, myHashV1, myPlain, myId).all<{ msg_key: string; peer: string; read_at: number }>();
 
     const readByKey = new Map<string, number>();
     for (const r of receivers.results || []) {
@@ -1369,8 +1553,8 @@ export async function syncChatReadStatus(
     const updateStmts: ReturnType<D1Database['prepare']>[] = [];
     for (const [key, readAt] of readByKey) {
       updateStmts.push(
-        db.prepare(`UPDATE chat_messages SET peer_read = 1, peer_read_at = ? WHERE mailbox_id = ? AND msg_key = ? AND from_address = ?`)
-          .bind(readAt, myId, key, myAddress)
+        db.prepare(`UPDATE chat_messages SET peer_read = 1, peer_read_at = ? WHERE mailbox_id = ? AND msg_key = ? AND (from_hash IN (?, ?) OR from_address = ?)`)
+          .bind(readAt, myId, key, myHashV2, myHashV1, myPlain)
       );
     }
     if (updateStmts.length > 0) {
@@ -1386,17 +1570,17 @@ export async function syncChatReadStatus(
   const mySent = await db.prepare(`
     SELECT msg_key, to_address AS peer, peer_read, peer_read_at
     FROM chat_messages
-    WHERE mailbox_id = ? AND from_address = ? AND msg_key IS NOT NULL
+    WHERE mailbox_id = ? AND (from_hash IN (?, ?) OR from_address = ?) AND msg_key IS NOT NULL
     ORDER BY created_at DESC
     LIMIT 500
-  `).bind(myId, myAddress).all<{ msg_key: string; peer: string; peer_read: number | boolean; peer_read_at: number }>();
+  `).bind(myId, myHashV2, myHashV1, myPlain).all<{ msg_key: string; peer: string; peer_read: number | boolean; peer_read_at: number }>();
 
-  const readReceipts: ReadReceipt[] = (mySent.results || []).map(r => ({
+  const readReceipts: ReadReceipt[] = await Promise.all((mySent.results || []).map(async r => ({
     msgKey: r.msg_key,
-    peer: r.peer,
+    peer: await decryptAddress(r.peer),
     read: !!r.peer_read,
     readAt: r.peer_read_at || 0,
-  }));
+  })));
 
   return { synced: due, syncAt, readReceipts };
 }
@@ -1424,11 +1608,14 @@ export async function getUnreadChatCount(db: D1Database, mailboxId: string): Pro
 export async function enforceRateLimit(db: D1Database, key: string, windowSeconds: number, maxCount: number): Promise<boolean> {
   const now = getCurrentTimestamp();
   const cutoff = now - windowSeconds;
-  const result = await db.prepare(`SELECT COUNT(*) AS count FROM rate_events WHERE ip = ? AND created_at >= ?`)
-    .bind(key, cutoff).first<{ count: number }>();
+  // 加密启用时对限流键做 HMAC，避免 rate_events.ip 泄露邮箱地址/IP 明文。
+  // 同时统计旧版本写入的明文键，迁移期间不会重置限流窗口。
+  const hashedKey = await hashRateLimitKey(key);
+  const result = await db.prepare(`SELECT COUNT(*) AS count FROM rate_events WHERE ip IN (?, ?) AND created_at >= ?`)
+    .bind(hashedKey, key, cutoff).first<{ count: number }>();
   if ((result?.count || 0) >= maxCount) return true;
   await db.prepare(`INSERT INTO rate_events (ip, action, created_at) VALUES (?, ?, ?)`)
-    .bind(key, 'rate', now).run();
+    .bind(hashedKey, 'rate', now).run();
   return false;
 }
 
@@ -1450,11 +1637,10 @@ export async function cleanupRateEvents(db: D1Database, keepSeconds = 86400): Pr
  * @returns 验证通过返回邮箱信息，否则 null
  */
 export async function verifyMailboxPassword(db: D1Database, address: string, password: string): Promise<Mailbox | null> {
-  const result = await db.prepare(`SELECT id, address, password, created_at, expires_at, ip_address, last_accessed FROM mailboxes WHERE address = ?`)
-    .bind(normalizeAddress(address)).first();
+  const result = await findMailboxRow(db, address);
   if (!result) return null;
 
-  const storedPassword = result.password as string;
+  const storedPassword = result.password;
   const ok = await verifyPassword(password, storedPassword);
   if (!ok) return null;
 
@@ -1464,13 +1650,437 @@ export async function verifyMailboxPassword(db: D1Database, address: string, pas
     await db.prepare(`UPDATE mailboxes SET password = ? WHERE id = ?`).bind(hashedPassword, result.id).run();
   }
 
+  const plainAddress = await ensureMailboxAddressEncrypted(db, result);
+
   return {
-    id: result.id as string,
-    address: result.address as string,
+    id: result.id,
+    address: plainAddress,
     password: storedPassword,
-    createdAt: result.created_at as number,
-    expiresAt: result.expires_at as number,
-    ipAddress: result.ip_address as string,
-    lastAccessed: result.last_accessed as number,
+    createdAt: result.created_at,
+    expiresAt: result.expires_at,
+    ipAddress: result.ip_address,
+    lastAccessed: result.last_accessed,
   };
+}
+
+// ============================================================================
+// 历史数据加密迁移（管理接口使用，按批次执行，避免单次请求 CPU 超时）
+// ============================================================================
+
+export interface EncryptionMigrationResult {
+  mailboxes: number;
+  emails: number;
+  chatMessages: number;
+  attachments: number;
+  chatAttachments: number;
+}
+
+export interface EncryptionStatus {
+  enabled: boolean;
+  pending: EncryptionMigrationResult;
+  skipped: EncryptionMigrationResult;
+}
+
+// 迁移游标：按主键向前推进，避免个别解密失败的行永远占住批次头部导致后续数据无法迁移
+async function getMigrationCursor(db: D1Database, category: string): Promise<string> {
+  const row = await db.prepare(`SELECT value FROM app_meta WHERE key = ?`)
+    .bind(`encrypt_cursor:${category}`)
+    .first<{ value: string }>();
+  return row?.value || '';
+}
+
+async function setMigrationCursor(db: D1Database, category: string, value: string): Promise<void> {
+  await db.prepare(`INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)`)
+    .bind(`encrypt_cursor:${category}`, value).run();
+}
+
+/** 记录无法自动迁移的行（解密失败 / 数据损坏），避免反复占用迁移批次 */
+async function markEncryptionSkipped(db: D1Database, category: string, rowId: string, reason: string): Promise<void> {
+  await db.prepare(`INSERT OR REPLACE INTO encryption_skipped (category, row_id, reason, created_at) VALUES (?, ?, ?, ?)`)
+    .bind(category, rowId, reason.slice(0, 200), getCurrentTimestamp()).run();
+}
+
+function nextMigrationCursor(rows: Array<{ id: string }>, limit: number): string {
+  if (rows.length === 0 || rows.length < limit) return '';
+  return rows[rows.length - 1].id;
+}
+
+/** 统计尚未加密的历史数据量（排除已记录为无法迁移的行） */
+export async function getEncryptionStatus(db: D1Database): Promise<EncryptionStatus> {
+  const pending: EncryptionMigrationResult = {
+    mailboxes: 0,
+    emails: 0,
+    chatMessages: 0,
+    attachments: 0,
+    chatAttachments: 0,
+  };
+  const skipped: EncryptionMigrationResult = {
+    mailboxes: 0,
+    emails: 0,
+    chatMessages: 0,
+    attachments: 0,
+    chatAttachments: 0,
+  };
+
+  const countOf = async (sql: string): Promise<number> => {
+    const row = await db.prepare(sql).first<{ count: number }>();
+    return row?.count || 0;
+  };
+
+  const notSkipped = (category: string) =>
+    `id NOT IN (SELECT row_id FROM encryption_skipped WHERE category = '${category}')`;
+
+  pending.mailboxes = await countOf(`SELECT COUNT(*) AS count FROM mailboxes WHERE (address_hash IS NULL OR address NOT LIKE 'encd:v2:%') AND ${notSkipped('mailboxes')}`);
+  pending.emails = await countOf(`SELECT COUNT(*) AS count FROM emails WHERE (from_hash IS NULL OR to_hash IS NULL OR from_address NOT LIKE 'encd:v2:%' OR to_address NOT LIKE 'encd:v2:%' OR (subject <> '' AND subject NOT LIKE 'enc:v2:%') OR (text_content <> '' AND text_content NOT LIKE 'enc:v2:%') OR (html_content <> '' AND html_content NOT LIKE 'enc:v2:%') OR (from_name <> '' AND from_name NOT LIKE 'enc:v2:%')) AND ${notSkipped('emails')}`);
+  pending.chatMessages = await countOf(`SELECT COUNT(*) AS count FROM chat_messages WHERE (from_hash IS NULL OR to_hash IS NULL OR from_address NOT LIKE 'encd:v2:%' OR to_address NOT LIKE 'encd:v2:%' OR (content <> '' AND content NOT LIKE 'enc:v2:%') OR (from_name <> '' AND from_name NOT LIKE 'enc:v2:%')) AND ${notSkipped('chatMessages')}`);
+  pending.attachments = await countOf(`SELECT COUNT(*) AS count FROM attachments WHERE (filename NOT LIKE 'enc:v2:%' OR (is_large = 0 AND content <> '' AND content NOT LIKE 'enc:v2:%')) AND ${notSkipped('attachments')}`);
+  pending.chatAttachments = await countOf(`SELECT COUNT(*) AS count FROM chat_attachments WHERE (filename NOT LIKE 'enc:v2:%' OR (is_large = 0 AND content <> '' AND content NOT LIKE 'enc:v2:%')) AND ${notSkipped('chatAttachments')}`);
+
+  for (const category of Object.keys(skipped) as Array<keyof EncryptionMigrationResult>) {
+    skipped[category] = await countOf(`SELECT COUNT(*) AS count FROM encryption_skipped WHERE category = '${category}'`);
+  }
+
+  return { enabled: isEncryptionEnabled(), pending, skipped };
+}
+
+/**
+ * 加密一批历史数据（每类最多 limit 条）。
+ * 需要先配置 MAIL_ENCRYPTION_KEY，否则会抛出错误。
+ */
+export async function encryptLegacyBatch(db: D1Database, limit = 20): Promise<EncryptionMigrationResult> {
+  if (!isEncryptionEnabled()) {
+    throw new Error('未配置 MAIL_ENCRYPTION_KEY，无法执行加密迁移');
+  }
+
+  const safeLimit = Math.max(1, Math.min(limit, 50));
+  // 附件单条可能很大（原 base64 → 解密 → 再加密会产生多份拷贝），单独限制为每批最多 2 条
+  const attachmentLimit = Math.max(1, Math.min(safeLimit, 2));
+  const result: EncryptionMigrationResult = {
+    mailboxes: 0,
+    emails: 0,
+    chatMessages: 0,
+    attachments: 0,
+    chatAttachments: 0,
+  };
+
+  // 1. 邮箱地址
+  const mailboxCursor = await getMigrationCursor(db, 'mailboxes');
+  const mailboxes = await db.prepare(
+    `SELECT id, address, address_hash FROM mailboxes
+     WHERE (address_hash IS NULL OR address NOT LIKE 'encd:v2:%')
+       AND id NOT IN (SELECT row_id FROM encryption_skipped WHERE category = 'mailboxes')
+       AND id > ?
+     ORDER BY id LIMIT ?`
+  ).bind(mailboxCursor, safeLimit).all<{ id: string; address: string; address_hash: string | null }>();
+  for (const row of mailboxes.results || []) {
+    const plain = await decryptAddress(row.address);
+    if (!plain || isDecryptionFailure(plain)) {
+      await markEncryptionSkipped(db, 'mailboxes', row.id, plain || 'decrypt failed');
+      continue;
+    }
+    const protectedAddress = await protectAddress(plain);
+    try {
+      await db.prepare(`UPDATE mailboxes SET address = ?, address_hash = ? WHERE id = ?`)
+        .bind(protectedAddress.value, protectedAddress.hash, row.id).run();
+      result.mailboxes++;
+    } catch (error) {
+      // 历史数据若存在大小写不同的重复地址，迁移到同一确定性密文会撞唯一索引；
+      // 记录后跳过，避免整个迁移批次反复失败。
+      await markEncryptionSkipped(db, 'mailboxes', row.id, error instanceof Error ? error.message : String(error));
+    }
+  }
+  await setMigrationCursor(db, 'mailboxes', nextMigrationCursor(mailboxes.results || [], safeLimit));
+
+  // 2. 邮件
+  const emailCursor = await getMigrationCursor(db, 'emails');
+  const emails = await db.prepare(
+    `SELECT id, from_address, from_name, to_address, subject, text_content, html_content FROM emails
+     WHERE (from_hash IS NULL OR to_hash IS NULL OR from_address NOT LIKE 'encd:v2:%' OR to_address NOT LIKE 'encd:v2:%'
+        OR (subject <> '' AND subject NOT LIKE 'enc:v2:%')
+        OR (text_content <> '' AND text_content NOT LIKE 'enc:v2:%')
+        OR (html_content <> '' AND html_content NOT LIKE 'enc:v2:%')
+        OR (from_name <> '' AND from_name NOT LIKE 'enc:v2:%'))
+       AND id NOT IN (SELECT row_id FROM encryption_skipped WHERE category = 'emails')
+       AND id > ?
+     ORDER BY id LIMIT ?`
+  ).bind(emailCursor, safeLimit).all<{
+    id: string; from_address: string; from_name: string; to_address: string;
+    subject: string; text_content: string; html_content: string;
+  }>();
+  for (const row of emails.results || []) {
+    const [fromPlain, toPlain, fromNamePlain, subjectPlain, textPlain, htmlPlain] = await Promise.all([
+      decryptAddress(row.from_address),
+      decryptAddress(row.to_address),
+      decryptText(row.from_name),
+      decryptText(row.subject),
+      decryptText(row.text_content),
+      decryptText(row.html_content),
+    ]);
+    if ([fromPlain, toPlain, fromNamePlain, subjectPlain, textPlain, htmlPlain].some(isDecryptionFailure)) {
+      await markEncryptionSkipped(db, 'emails', row.id, 'decrypt failed');
+      continue;
+    }
+
+    const [from, to] = await Promise.all([
+      protectAddress(fromPlain),
+      protectAddress(toPlain),
+    ]);
+    const [fromName, subject, textContent, htmlContent] = await Promise.all([
+      encryptText(fromNamePlain),
+      encryptText(subjectPlain),
+      encryptText(textPlain),
+      encryptText(htmlPlain),
+    ]);
+    await db.prepare(`UPDATE emails SET from_address = ?, from_hash = ?, from_name = ?, to_address = ?, to_hash = ?, subject = ?, text_content = ?, html_content = ? WHERE id = ?`)
+      .bind(from.value, from.hash, fromName, to.value, to.hash, subject, textContent, htmlContent, row.id).run();
+    result.emails++;
+  }
+  await setMigrationCursor(db, 'emails', nextMigrationCursor(emails.results || [], safeLimit));
+
+  // 3. 站内聊天消息
+  const chatCursor = await getMigrationCursor(db, 'chatMessages');
+  const chatMessages = await db.prepare(
+    `SELECT id, from_address, from_name, to_address, content FROM chat_messages
+     WHERE (from_hash IS NULL OR to_hash IS NULL OR from_address NOT LIKE 'encd:v2:%' OR to_address NOT LIKE 'encd:v2:%'
+        OR (content <> '' AND content NOT LIKE 'enc:v2:%')
+        OR (from_name <> '' AND from_name NOT LIKE 'enc:v2:%'))
+       AND id NOT IN (SELECT row_id FROM encryption_skipped WHERE category = 'chatMessages')
+       AND id > ?
+     ORDER BY id LIMIT ?`
+  ).bind(chatCursor, safeLimit).all<{ id: string; from_address: string; from_name: string; to_address: string; content: string }>();
+  for (const row of chatMessages.results || []) {
+    const [fromPlain, toPlain, fromNamePlain, contentPlain] = await Promise.all([
+      decryptAddress(row.from_address),
+      decryptAddress(row.to_address),
+      decryptText(row.from_name),
+      decryptText(row.content),
+    ]);
+    if ([fromPlain, toPlain, fromNamePlain, contentPlain].some(isDecryptionFailure)) {
+      await markEncryptionSkipped(db, 'chatMessages', row.id, 'decrypt failed');
+      continue;
+    }
+
+    const [from, to] = await Promise.all([
+      protectAddress(fromPlain),
+      protectAddress(toPlain),
+    ]);
+    const [fromName, content] = await Promise.all([
+      encryptText(fromNamePlain),
+      encryptText(contentPlain),
+    ]);
+    await db.prepare(`UPDATE chat_messages SET from_address = ?, from_hash = ?, from_name = ?, to_address = ?, to_hash = ?, content = ? WHERE id = ?`)
+      .bind(from.value, from.hash, fromName, to.value, to.hash, content, row.id).run();
+    result.chatMessages++;
+  }
+  await setMigrationCursor(db, 'chatMessages', nextMigrationCursor(chatMessages.results || [], safeLimit));
+
+  // 4. 邮件附件
+  const attachmentCursor = await getMigrationCursor(db, 'attachments');
+  const attachments = await db.prepare(
+    `SELECT id, filename, content, is_large, chunks_count FROM attachments
+     WHERE (filename NOT LIKE 'enc:v2:%' OR (is_large = 0 AND content <> '' AND content NOT LIKE 'enc:v2:%'))
+       AND id NOT IN (SELECT row_id FROM encryption_skipped WHERE category = 'attachments')
+       AND id > ?
+     ORDER BY id LIMIT ?`
+  ).bind(attachmentCursor, attachmentLimit).all<{ id: string; filename: string; content: string; is_large: number | boolean; chunks_count: number }>();
+  for (const row of attachments.results || []) {
+    const isLarge = !!row.is_large;
+    let plainContent = await decryptText(row.content);
+    if (isLarge) {
+      plainContent = await getAttachmentContent(db, row.id, row.chunks_count);
+      plainContent = await decryptText(plainContent);
+    }
+    const plainFilename = await decryptText(row.filename);
+    if (isDecryptionFailure(plainContent) || isDecryptionFailure(plainFilename)) {
+      await markEncryptionSkipped(db, 'attachments', row.id, 'decrypt failed');
+      continue;
+    }
+
+    const encryptedFilename = await encryptText(plainFilename);
+    const encryptedContent = await encryptText(plainContent);
+    const newChunks = encryptedContent.length > CHUNK_SIZE ? Math.ceil(encryptedContent.length / CHUNK_SIZE) : 0;
+
+    // [atomic] 删旧块、写新块、更新主表必须在同一事务里，否则中断会导致附件永久损坏
+    const statements: ReturnType<D1Database['prepare']>[] = [
+      db.prepare(`DELETE FROM attachment_chunks WHERE attachment_id = ?`).bind(row.id),
+    ];
+    if (newChunks > 0) {
+      for (let i = 0; i < newChunks; i++) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, encryptedContent.length);
+        statements.push(
+          db.prepare(`INSERT INTO attachment_chunks (id, attachment_id, chunk_index, content) VALUES (?, ?, ?, ?)`)
+            .bind(generateId(), row.id, i, encryptedContent.substring(start, end))
+        );
+      }
+    }
+    statements.push(
+      db.prepare(`UPDATE attachments SET filename = ?, content = ?, is_large = ?, chunks_count = ? WHERE id = ?`)
+        .bind(encryptedFilename, newChunks > 0 ? '' : encryptedContent, newChunks > 0 ? 1 : 0, newChunks, row.id)
+    );
+    await db.batch(statements);
+    result.attachments++;
+  }
+  await setMigrationCursor(db, 'attachments', nextMigrationCursor(attachments.results || [], attachmentLimit));
+
+  // 5. 站内聊天附件
+  const chatAttachmentCursor = await getMigrationCursor(db, 'chatAttachments');
+  const chatAttachments = await db.prepare(
+    `SELECT id, filename, content, is_large, chunks_count FROM chat_attachments
+     WHERE (filename NOT LIKE 'enc:v2:%' OR (is_large = 0 AND content <> '' AND content NOT LIKE 'enc:v2:%'))
+       AND id NOT IN (SELECT row_id FROM encryption_skipped WHERE category = 'chatAttachments')
+       AND id > ?
+     ORDER BY id LIMIT ?`
+  ).bind(chatAttachmentCursor, attachmentLimit).all<{ id: string; filename: string; content: string; is_large: number | boolean; chunks_count: number }>();
+  for (const row of chatAttachments.results || []) {
+    const isLarge = !!row.is_large;
+    let plainContent = await decryptText(row.content);
+    if (isLarge) {
+      let joined = '';
+      for (let i = 0; i < row.chunks_count; i++) {
+        const chunk = await db.prepare(`SELECT content FROM chat_attachment_chunks WHERE attachment_id = ? AND chunk_index = ?`).bind(row.id, i).first();
+        if (chunk && chunk.content) joined += chunk.content as string;
+      }
+      plainContent = await decryptText(joined);
+    }
+    const plainFilename = await decryptText(row.filename);
+    if (isDecryptionFailure(plainContent) || isDecryptionFailure(plainFilename)) {
+      await markEncryptionSkipped(db, 'chatAttachments', row.id, 'decrypt failed');
+      continue;
+    }
+
+    const encryptedFilename = await encryptText(plainFilename);
+    const encryptedContent = await encryptText(plainContent);
+    const newChunks = encryptedContent.length > CHUNK_SIZE ? Math.ceil(encryptedContent.length / CHUNK_SIZE) : 0;
+
+    // [atomic] 删旧块、写新块、更新主表必须在同一事务里，否则中断会导致附件永久损坏
+    const statements: ReturnType<D1Database['prepare']>[] = [
+      db.prepare(`DELETE FROM chat_attachment_chunks WHERE attachment_id = ?`).bind(row.id),
+    ];
+    if (newChunks > 0) {
+      for (let i = 0; i < newChunks; i++) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, encryptedContent.length);
+        statements.push(
+          db.prepare(`INSERT INTO chat_attachment_chunks (id, attachment_id, chunk_index, content) VALUES (?, ?, ?, ?)`)
+            .bind(generateId(), row.id, i, encryptedContent.substring(start, end))
+        );
+      }
+    }
+    statements.push(
+      db.prepare(`UPDATE chat_attachments SET filename = ?, content = ?, is_large = ?, chunks_count = ? WHERE id = ?`)
+        .bind(encryptedFilename, newChunks > 0 ? '' : encryptedContent, newChunks > 0 ? 1 : 0, newChunks, row.id)
+    );
+    await db.batch(statements);
+    result.chatAttachments++;
+  }
+  await setMigrationCursor(db, 'chatAttachments', nextMigrationCursor(chatAttachments.results || [], attachmentLimit));
+
+  return result;
+}
+
+// ============================================================================
+// 站点公告（单条，固定 id = 'current'）
+// ============================================================================
+export type AnnouncementLevel = 'info' | 'success' | 'warning' | 'important';
+
+export interface Announcement {
+  id: string;
+  title: string;
+  content: string;
+  titleEn: string;
+  contentEn: string;
+  level: AnnouncementLevel;
+  isActive: boolean;
+  startsAt: number;
+  endsAt: number;
+  updatedAt: number;
+}
+
+export interface SaveAnnouncementParams {
+  title: string;
+  content: string;
+  titleEn?: string;
+  contentEn?: string;
+  level?: AnnouncementLevel;
+  isActive?: boolean;
+  startsAt?: number;
+  endsAt?: number;
+}
+
+const ANNOUNCEMENT_ID = 'current';
+const ANNOUNCEMENT_LEVELS: AnnouncementLevel[] = ['info', 'success', 'warning', 'important'];
+
+interface AnnouncementRow {
+  id: string;
+  title: string;
+  content: string;
+  title_en: string | null;
+  content_en: string | null;
+  level: string | null;
+  is_active: number | null;
+  starts_at: number | null;
+  ends_at: number | null;
+  updated_at: number;
+}
+
+function mapAnnouncementRow(row: AnnouncementRow): Announcement {
+  const level = (row.level || 'info') as AnnouncementLevel;
+  return {
+    id: row.id,
+    title: row.title,
+    content: row.content,
+    titleEn: row.title_en || '',
+    contentEn: row.content_en || '',
+    level: ANNOUNCEMENT_LEVELS.includes(level) ? level : 'info',
+    isActive: (row.is_active ?? 1) === 1,
+    startsAt: row.starts_at || 0,
+    endsAt: row.ends_at || 0,
+    updatedAt: row.updated_at,
+  };
+}
+
+/** 读取当前公告（包含未启用/未到时间的记录，供管理页编辑） */
+export async function getAnnouncement(db: D1Database): Promise<Announcement | null> {
+  const row = await db.prepare(`SELECT * FROM announcements WHERE id = ?`)
+    .bind(ANNOUNCEMENT_ID)
+    .first<AnnouncementRow>();
+  return row ? mapAnnouncementRow(row) : null;
+}
+
+/** 读取当前对外展示的公告（启用且在有效期内） */
+export async function getActiveAnnouncement(db: D1Database, now = getCurrentTimestamp()): Promise<Announcement | null> {
+  const announcement = await getAnnouncement(db);
+  if (!announcement || !announcement.isActive) return null;
+  if (announcement.startsAt > 0 && announcement.startsAt > now) return null;
+  if (announcement.endsAt > 0 && announcement.endsAt < now) return null;
+  return announcement;
+}
+
+/** 保存（新增或覆盖）当前公告 */
+export async function saveAnnouncement(db: D1Database, params: SaveAnnouncementParams): Promise<Announcement> {
+  const level = params.level && ANNOUNCEMENT_LEVELS.includes(params.level) ? params.level : 'info';
+  await db.prepare(`INSERT OR REPLACE INTO announcements (id, title, content, title_en, content_en, level, is_active, starts_at, ends_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .bind(
+      ANNOUNCEMENT_ID,
+      params.title.slice(0, 100),
+      params.content.slice(0, 5000),
+      (params.titleEn || '').slice(0, 100),
+      (params.contentEn || '').slice(0, 5000),
+      level,
+      params.isActive === false ? 0 : 1,
+      Math.max(0, Math.floor(params.startsAt || 0)),
+      Math.max(0, Math.floor(params.endsAt || 0)),
+      getCurrentTimestamp()
+    )
+    .run();
+
+  const saved = await getAnnouncement(db);
+  if (!saved) throw new Error('公告保存失败');
+  return saved;
+}
+
+/** 删除当前公告 */
+export async function deleteAnnouncement(db: D1Database): Promise<void> {
+  await db.prepare(`DELETE FROM announcements WHERE id = ?`).bind(ANNOUNCEMENT_ID).run();
 }

@@ -70,7 +70,12 @@ const Header: React.FC<HeaderProps> = ({
       <Container>
         <div className="flex items-center justify-between py-4">
           <Link to="/" className="text-xl md:text-2xl font-bold tracking-tight hover:text-primary transition-colors">
-            {t('app.title')}
+            <span className="hidden md:inline">{t('app.title')}</span>
+            <span className="hidden sm:inline md:hidden">秒邮</span>
+            <span className="sm:hidden flex flex-col leading-none text-center">
+              <span>秒</span>
+              <span>邮</span>
+            </span>
           </Link>
           
           <div className="flex items-center bg-muted/60 rounded-xl px-3 py-1.5 shadow-sm">

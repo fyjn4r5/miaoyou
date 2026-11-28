@@ -36,9 +36,16 @@ import {
   syncChatReadStatus,
   getDeletedChatKeys,
   editInternalMessage,
-  deleteChatMessage
+  deleteChatMessage,
+  getEncryptionStatus,
+  encryptLegacyBatch,
+  getAnnouncement,
+  getActiveAnnouncement,
+  saveAnnouncement,
+  deleteAnnouncement
 } from './database';
 import { generateRandomAddress, generatePassword, isValidEmailAddress, extractMailboxName, getCurrentTimestamp } from './utils';
+import { decryptAddress } from './crypto';
 
 // 创建 Hono 应用
 const app = new Hono<{ Bindings: Env }>();
@@ -99,7 +106,7 @@ function unauthorized(c: AuthenticatedContext) {
 app.use('/*', cors({
   origin: '*',
   allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Content-Type', 'X-Mailbox-Password'],
+  allowHeaders: ['Content-Type', 'X-Mailbox-Password', 'X-Migration-Secret'],
   maxAge: 86400,
 }));
 
@@ -141,6 +148,21 @@ app.get('/api/config', (c) => {
     return c.json({ 
       success: false, 
       error: '获取配置失败',
+      message: error instanceof Error ? error.message : String(error)
+    }, 500);
+  }
+});
+
+// 获取当前对外展示的公告（公开接口）
+app.get('/api/announcement', async (c) => {
+  try {
+    const announcement = await getActiveAnnouncement(c.env.DB);
+    return c.json({ success: true, announcement });
+  } catch (error) {
+    console.error('获取公告失败:', error);
+    return c.json({
+      success: false,
+      error: '获取公告失败',
       message: error instanceof Error ? error.message : String(error)
     }, 500);
   }
@@ -652,7 +674,7 @@ app.post('/api/mailboxes/:address/chat/messages/:msgKey/edit', async (c) => {
       return c.json({ success: false, error: '消息不存在或无权编辑' }, 404);
     }
 
-    const updated = await editInternalMessage(c.env.DB, auth.id, address, peerRow.to_address, msgKey, content);
+    const updated = await editInternalMessage(c.env.DB, auth.id, address, await decryptAddress(peerRow.to_address), msgKey, content);
     if (!updated) {
       return c.json({ success: false, error: '消息不存在或无权编辑' }, 404);
     }
@@ -688,7 +710,7 @@ app.delete('/api/mailboxes/:address/chat/messages/:msgKey', async (c) => {
       return c.json({ success: false, error: '消息不存在或无权删除' }, 404);
     }
 
-    const deleted = await deleteChatMessage(c.env.DB, auth.id, address, peerRow.to_address, msgKey);
+    const deleted = await deleteChatMessage(c.env.DB, auth.id, address, await decryptAddress(peerRow.to_address), msgKey);
     if (!deleted) {
       return c.json({ success: false, error: '消息不存在或无权删除' }, 404);
     }
@@ -860,6 +882,13 @@ app.get('/api/attachments/:id', async (c) => {
 // AI 聊天
 app.post('/api/chat', async (c) => {
   try {
+    // 按 IP 限流：每个 IP 每小时最多 30 次，防止 AI 额度被陌生人刷
+    const ip = c.req.header('CF-Connecting-IP') || 'unknown';
+    const limited = await enforceRateLimit(c.env.DB, `ai-chat:${ip}`, 3600, 30);
+    if (limited) {
+      return c.json({ success: false, error: 'AI 请求过于频繁，请 1 小时后再试' }, 429);
+    }
+
     const body = await c.req.json();
     const { message, history = [], systemPrompt, max_tokens } = body;
 
@@ -873,12 +902,18 @@ app.post('/api/chat', async (c) => {
       { role: 'user', content: message }
     ];
 
+    // 限制单次输出长度，避免被恶意拉长请求
+    const requestedMaxTokens = Number(max_tokens);
+    const safeMaxTokens = Number.isFinite(requestedMaxTokens)
+      ? Math.min(Math.max(requestedMaxTokens, 1), 1200)
+      : 800;
+
     const aiResponse = await c.env.AI.run(
       '@cf/meta/llama-4-scout-17b-16e-instruct',
       {
         messages,
         temperature: 0.75,
-        max_tokens: max_tokens || 800,
+        max_tokens: safeMaxTokens,
         stream: true
       }
     );
@@ -1041,6 +1076,165 @@ app.post('/api/emails/batch/unread', async (c) => {
     return c.json({ 
       success: false, 
       error: '批量标记邮件为未读失败',
+      message: error instanceof Error ? error.message : String(error)
+    }, 500);
+  }
+});
+
+// ============================================================================
+// 加密管理接口（需 X-Migration-Secret 或 MIGRATION_SECRET，未配置则禁用）
+// ============================================================================
+function checkMigrationSecret(c: AuthenticatedContext): boolean {
+  const expected = c.env.MIGRATION_SECRET || '';
+  if (!expected) return false;
+  const provided = c.req.header('X-Migration-Secret') || '';
+  if (provided.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < provided.length; i++) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+// 解析公告时间：支持秒级时间戳、毫秒级时间戳或 ISO 字符串，返回秒级时间戳；0 表示不限
+function parseAnnouncementTime(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value > 1e12 ? value / 1000 : value);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : Math.floor(parsed / 1000);
+  }
+  return 0;
+}
+
+// 读取公告（管理接口，包含未启用的记录）
+app.get('/api/admin/announcement', async (c) => {
+  if (!checkMigrationSecret(c)) {
+    return c.json({ success: false, error: 'unauthorized' }, 401);
+  }
+  try {
+    const announcement = await getAnnouncement(c.env.DB);
+    return c.json({ success: true, announcement });
+  } catch (error) {
+    console.error('获取公告失败:', error);
+    return c.json({
+      success: false,
+      error: '获取公告失败',
+      message: error instanceof Error ? error.message : String(error)
+    }, 500);
+  }
+});
+
+// 保存公告（管理接口）
+app.put('/api/admin/announcement', async (c) => {
+  if (!checkMigrationSecret(c)) {
+    return c.json({ success: false, error: 'unauthorized' }, 401);
+  }
+  try {
+    let body: any = {};
+    try {
+      body = await c.req.json();
+    } catch {
+      body = {};
+    }
+
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    const content = typeof body?.content === 'string' ? body.content.trim() : '';
+    if (!title || !content) {
+      return c.json({ success: false, error: '标题和内容不能为空' }, 400);
+    }
+    if (title.length > 100 || content.length > 5000) {
+      return c.json({ success: false, error: '标题最多 100 字，内容最多 5000 字' }, 400);
+    }
+
+    const levels = ['info', 'success', 'warning', 'important'];
+    const level = levels.includes(body?.level) ? body.level : 'info';
+    const startsAt = parseAnnouncementTime(body?.startsAt);
+    const endsAt = parseAnnouncementTime(body?.endsAt);
+    if (startsAt && endsAt && endsAt <= startsAt) {
+      return c.json({ success: false, error: '结束时间必须晚于开始时间' }, 400);
+    }
+
+    const announcement = await saveAnnouncement(c.env.DB, {
+      title,
+      content,
+      titleEn: typeof body?.titleEn === 'string' ? body.titleEn.trim() : '',
+      contentEn: typeof body?.contentEn === 'string' ? body.contentEn.trim() : '',
+      level,
+      isActive: body?.isActive !== false,
+      startsAt,
+      endsAt
+    });
+
+    return c.json({ success: true, announcement });
+  } catch (error) {
+    console.error('保存公告失败:', error);
+    return c.json({
+      success: false,
+      error: '保存公告失败',
+      message: error instanceof Error ? error.message : String(error)
+    }, 500);
+  }
+});
+
+// 删除公告（管理接口）
+app.delete('/api/admin/announcement', async (c) => {
+  if (!checkMigrationSecret(c)) {
+    return c.json({ success: false, error: 'unauthorized' }, 401);
+  }
+  try {
+    await deleteAnnouncement(c.env.DB);
+    return c.json({ success: true });
+  } catch (error) {
+    console.error('删除公告失败:', error);
+    return c.json({
+      success: false,
+      error: '删除公告失败',
+      message: error instanceof Error ? error.message : String(error)
+    }, 500);
+  }
+});
+
+// 查看加密是否启用、还有多少历史明文数据待迁移
+app.get('/api/admin/encryption/status', async (c) => {
+  if (!checkMigrationSecret(c)) {
+    return c.json({ success: false, error: 'unauthorized' }, 401);
+  }
+  try {
+    const status = await getEncryptionStatus(c.env.DB);
+    return c.json({ success: true, ...status });
+  } catch (error) {
+    console.error('获取加密状态失败:', error);
+    return c.json({
+      success: false,
+      error: '获取加密状态失败',
+      message: error instanceof Error ? error.message : String(error)
+    }, 500);
+  }
+});
+
+// 分批加密历史明文数据（每类默认 20 条，最大 50 条，避免 Worker CPU 超时）
+app.post('/api/admin/encryption/migrate', async (c) => {
+  if (!checkMigrationSecret(c)) {
+    return c.json({ success: false, error: 'unauthorized' }, 401);
+  }
+  try {
+    let limit = 20;
+    try {
+      const body = await c.req.json();
+      if (typeof body?.limit === 'number') limit = body.limit;
+    } catch {
+      // 无请求体时使用默认值
+    }
+    const result = await encryptLegacyBatch(c.env.DB, limit);
+    const status = await getEncryptionStatus(c.env.DB);
+    return c.json({ success: true, migrated: result, remaining: status.pending });
+  } catch (error) {
+    console.error('加密迁移失败:', error);
+    return c.json({
+      success: false,
+      error: '加密迁移失败',
       message: error instanceof Error ? error.message : String(error)
     }, 500);
   }

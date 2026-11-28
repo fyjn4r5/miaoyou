@@ -636,3 +636,17 @@ export const clearInternalChat = async (address: string, withAddress: string, ho
     return { success: false, error };
   }
 };
+export type AnnouncementLevel = 'info' | 'success' | 'warning' | 'important';
+
+export interface AnnouncementData {
+  id: string;
+  title: string;
+  content: string;
+  titleEn: string;
+  contentEn: string;
+  level: AnnouncementLevel;
+  isActive: boolean;
+  startsAt: number;
+  endsAt: number;
+  updatedAt: number;
+}

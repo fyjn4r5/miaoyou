@@ -1,6 +1,7 @@
 import { Env } from './types';
 import { initializeDatabase, cleanupExpiredMailboxes, cleanupExpiredMails, cleanupRateEvents } from './database';
 import { handleEmail } from './email-handler';
+import { configureEncryption } from './crypto';
 import app from './routes';
 
 // 数据库初始化标志：避免每个请求都执行几十条 D1 语句（初始化+全表 UPDATE），
@@ -22,6 +23,7 @@ function ensureDatabaseInitialized(env: Env): Promise<void> {
 export default {
   // 处理HTTP请求
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    configureEncryption(env.MAIL_ENCRYPTION_KEY);
     const url = new URL(request.url);
 
     // 非 API 请求：优先提供前端静态资源（frontend/dist），未命中则回退到 index.html（SPA 路由刷新）
@@ -74,6 +76,7 @@ export default {
   
   // 处理邮件
   async email(message: any, env: Env, _ctx: ExecutionContext): Promise<void> {
+    configureEncryption(env.MAIL_ENCRYPTION_KEY);
     try {
       await handleEmail(message, env);
     } catch (error) {
@@ -84,6 +87,7 @@ export default {
   
   // 定时任务 - 每小时清理过期邮箱以及过期邮件和已被阅读的邮件
   async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+    configureEncryption(env.MAIL_ENCRYPTION_KEY);
     try {
       const deleted = await cleanupExpiredMailboxes(env.DB);
       console.log(`已清理 ${deleted} 个过期邮箱`);
