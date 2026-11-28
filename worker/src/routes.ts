@@ -1249,7 +1249,7 @@ app.post('/api/send-email', async (c) => {
       return c.json({ success: false, error: '未配置发信绑定 SEND_EMAIL' }, 503);
     }
     const body = await c.req.json();
-    const { from, to, subject, text } = body || {};
+    const { from, to, subject, text, attachments } = body || {};
     if (!from || !to || !subject) {
       return c.json({ success: false, error: '缺少 from/to/subject' }, 400);
     }
@@ -1258,6 +1258,7 @@ app.post('/api/send-email', async (c) => {
       to,
       subject,
       text: text || '',
+      attachments: Array.isArray(attachments) ? attachments : [],
     });
     return c.json({ success: true });
   } catch (error) {
